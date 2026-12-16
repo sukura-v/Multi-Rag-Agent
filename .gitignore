@@ -1,0 +1,22 @@
+# 数据与实验产物（体积大/含个人运行结果，不入库）
+data/
+outputs/
+
+# 环境与密钥
+.env
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# 编辑器
+.vscode/
+.idea/
+
+# 备份
+_skeleton_backup/
+
+# 课程作业材料（不推送）
+大作业要求_截止日期12月19.pptx
