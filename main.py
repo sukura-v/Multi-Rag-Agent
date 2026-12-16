@@ -19,9 +19,10 @@ from agent.graph import run_query  # noqa: E402
 
 
 def list_tools():
-    from agent.node import TOOLS
-    print(f"智能体共 {len(TOOLS)} 个 MCP 工具：")
-    for t in TOOLS:
+    from agent.node import get_agent
+    agent = get_agent()
+    print(f"智能体共 {len(agent.tools)} 个 MCP 工具：")
+    for t in agent.tools:
         print(f"- {t.name}: {(t.description or '').splitlines()[0]}")
 
 

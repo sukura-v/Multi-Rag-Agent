@@ -3,7 +3,7 @@
 
     no_kb      无知识库：模型直接凭参数知识作答（1 次调用）
     single_rag 单轮 RAG：检索一次 Top-K 片段拼入上下文后作答（1 次调用 + 1 次检索）
-    multi_rag  多轮 RAG：Skill 驱动的多跳智能体（LangGraph 循环，多次检索）
+    multi_rag  多轮 RAG：Skill 驱动的多跳智能体（手写主控循环，多次检索）
 
 固定题集（seed=42），逐题结果存 outputs/qa_eval_<mode>.csv，
 汇总存 outputs/qa_eval_summary.json。需要 .env 中配置大模型 API。
@@ -15,6 +15,7 @@
 import argparse
 import csv
 import json
+import os
 import sys
 import time
 from pathlib import Path
@@ -23,6 +24,7 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from agent.llm import chat as llm_chat  # noqa: E402  导入即加载 .env
 from experiments.eval_core import (  # noqa: E402
     DEFAULT_QA_N, OUTPUT_DIR, em_score, f1_score, load_queries,
     parse_answer, sample_subset,
@@ -36,28 +38,28 @@ QA_SYSTEM_PROMPT = """你是问答助手。请只依据提供的证据回答问�
 """
 
 
-def _answer_item(llm, item, context_text):
+def _answer_item(item, context_text):
     """构造问题+上下文并调用一次模型，返回 (回答文本, 调用次数)。"""
     question = item["query"]
     prompt = f"问题：{question}\n\n参考资料：\n{context_text}\n\n请作答。"
-    response = llm.invoke([
+    response = llm_chat([
         {"role": "system", "content": QA_SYSTEM_PROMPT},
         {"role": "user", "content": prompt},
     ])
-    return response.content, 1
+    return response.choices[0].message.content or "", 1
 
 
-def eval_no_kb(llm, questions):
+def eval_no_kb(questions):
     rows = []
     for item in questions:
         t0 = time.time()
-        raw, calls = _answer_item(llm, item, "（无知识库，仅凭你自己的知识回答）")
+        raw, calls = _answer_item(item, "（无知识库，仅凭你自己的知识回答）")
         latency = time.time() - t0
         rows.append(_make_row(item, raw, calls, latency, "no_kb"))
     return rows
 
 
-def eval_single_rag(llm, questions, retriever, method, top_k=5):
+def eval_single_rag(questions, retriever, method, top_k=5):
     rows = []
     for item in questions:
         t0 = time.time()
@@ -66,8 +68,7 @@ def eval_single_rag(llm, questions, retriever, method, top_k=5):
             f"[{r['rank']}] {r['title']} | {r['source']} | {r['url']} | {r['published_at']}\n{r['content']}"
             for r in results
         )
-        raw, calls = _answer_item(llm, item, context)
-        calls += 0  # 检索不走大模型
+        raw, calls = _answer_item(item, context)
         latency = time.time() - t0
         row = _make_row(item, raw, calls, latency, "single_rag")
         row["retrieval_hit"] = int(any(
@@ -78,9 +79,9 @@ def eval_single_rag(llm, questions, retriever, method, top_k=5):
     return rows
 
 
-def eval_multi_rag(llm_unused, questions, max_hop=3):
-    """多轮 RAG：使用 LangGraph 智能体（agent/graph.py）。"""
-    from agent.graph import run_query  # 延迟导入，避免加载 MCP 服务
+def eval_multi_rag(questions, max_hop=3):
+    """多轮 RAG：使用手写主控循环（agent/graph.py）。"""
+    from agent.graph import run_query  # 延迟导入，避免拉起 MCP 子进程
 
     rows = []
     for item in questions:
@@ -149,24 +150,22 @@ def _append_summary(summary):
 
 def run_eval(mode="all", method="BM25", num_questions=DEFAULT_QA_N):
     """供 MCP 工具与命令行共同使用的入口。"""
-    try:
-        from agent.llm import build_llm
-    except Exception as e:
-        return f"无法加载大模型模块：{e}\n请先安装依赖并配置 .env（见 .env.example）"
+    if not os.getenv("OPENAI_API_KEY"):
+        return ("未配置大模型 API：请复制 .env.example 为 .env，"
+                "填写 OPENAI_API_KEY / OPENAI_API_BASE / OPENAI_MODEL_NAME 后重试")
 
-    llm = build_llm()
     questions = sample_subset(load_queries(), num_questions)
     modes = ["no_kb", "single_rag", "multi_rag"] if mode == "all" else [mode]
 
     output = ["=" * 60, f"问答评估：题数={len(questions)}, 方法={method}, seed=42"]
     for m in modes:
         if m == "no_kb":
-            rows = eval_no_kb(llm, questions)
+            rows = eval_no_kb(questions)
         elif m == "single_rag":
             from retriever import Retriever
-            rows = eval_single_rag(llm, questions, Retriever(), method)
+            rows = eval_single_rag(questions, Retriever(), method)
         elif m == "multi_rag":
-            rows = eval_multi_rag(llm, questions)
+            rows = eval_multi_rag(questions)
         else:
             return f"未知问答方式: {m}"
         if not rows:

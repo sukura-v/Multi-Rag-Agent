@@ -1,22 +1,21 @@
 # -*- coding: utf-8 -*-
-"""智能体节点：状态定义、初始化、思考（含多跳控制）、路由、最终输出。
+"""智能体主控（手写实现，不依赖任何 Agent 框架）。
 
-设计要点：
-- 状态 MessagesState 维护完整对话上下文，另含 query / hop_count / max_hop / trace。
-- Skills 按任务注入：默认加载 skills/rag_qa.md 作为系统提示词的一部分。
-- 停止条件：模型不再发起工具调用，或达到 max_hop（强制无工具作答）。
-- trace 记录每一步的执行轨迹（工具名与参数），便于实验统计调用次数与行为分析。
+对应作业要求"组织模型与工具调用循环 / 维护上下文与证据 / 记录执行轨迹 /
+处理停止条件 / 保留普通问答能力"，循环流程：
+
+    1. init  ：组装系统提示词（注入 skills/rag_qa.md）与用户问题
+    2. think ：调用大模型，模型决定发起工具调用（检索/读证据）或直接作答
+    3. route ：有 tool_calls 则逐个执行 MCP 工具，把结果写回上下文，进入下一跳
+               无 tool_calls 则输出最终答案
+    4. 停止条件：模型不再发起工具调用，或达到 max_hop 后强制无工具作答
 """
 
+import json
 import os
-from typing import Annotated, List, Literal
 
-from langchain_core.messages import HumanMessage, SystemMessage
-from langgraph.graph import add_messages
-from typing_extensions import TypedDict
-
-from agent.llm import llm
-from agent.tools import load_mcp_tools
+from agent.llm import chat
+from agent.tools import MCPClient
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SKILL_PATH = os.path.join(ROOT, "skills", "rag_qa.md")
@@ -49,71 +48,132 @@ def _load_skill():
 
 SYSTEM_PROMPT = BASE_PROMPT + "\n\n" + _load_skill()
 
-TOOLS = load_mcp_tools()
-llm_with_tools = llm.bind_tools(TOOLS)
 
-TOOL_NAMES = {t.name for t in TOOLS}
-
-
-class State(TypedDict):
-    messages: Annotated[list, add_messages]
-    query: str
-    hop_count: int
-    max_hop: int
-    trace: List[dict]
-    results: str
-
-
-def init(state: State):
-    """初始化：组装系统提示词 + 用户问题。"""
-    return {
-        "messages": [SystemMessage(content=SYSTEM_PROMPT),
-                     HumanMessage(content=state["query"])],
-        "hop_count": 0,
-        "trace": [],
-    }
+def tools_to_openai_schema(mcp_tools):
+    """把 MCP 工具描述转换为 OpenAI function calling 的 tools 参数格式。"""
+    schemas = []
+    for t in mcp_tools:
+        schemas.append({
+            "type": "function",
+            "function": {
+                "name": t.name,
+                "description": t.description or "",
+                "parameters": t.inputSchema or {"type": "object", "properties": {}},
+            },
+        })
+    return schemas
 
 
-def think(state: State):
-    """模型决策：选择工具（检索/读证据）或直接作答；到达最大跳数时强制作答。"""
-    hop = state.get("hop_count", 0)
-    max_hop = state.get("max_hop", 3)
-    trace = list(state.get("trace", []))
-
-    if hop >= max_hop:
-        # 停止条件：达到最大跳数，去掉工具能力，要求基于已有证据作答
-        response = llm.invoke([
-            SystemMessage(content=SYSTEM_PROMPT
-                          + "\n\n已达到最大检索轮数，请立即基于已获得的证据作答。"),
-            *state["messages"][1:],
-        ])
-        trace.append({"hop": hop + 1, "action": "force_answer"})
-        return {"messages": [response], "hop_count": hop + 1, "trace": trace}
-
-    response = llm_with_tools.invoke(state["messages"])
-    entry = {"hop": hop + 1, "action": "llm",
-             "tool_calls": [
-                 {"name": tc.get("name"), "args": tc.get("args")}
-                 for tc in (getattr(response, "tool_calls", None) or [])
-             ]}
-    trace.append(entry)
-    return {"messages": [response], "hop_count": hop + 1, "trace": trace}
+def _safe_json(arguments):
+    """模型的工具参数是 JSON 字符串，解析失败时回退为空参数。"""
+    if isinstance(arguments, dict):
+        return arguments
+    try:
+        return json.loads(arguments or "{}")
+    except json.JSONDecodeError:
+        return {}
 
 
-def route_action(state: State) -> Literal["tools", "final_output"]:
-    """条件路由：有工具调用请求则进工具节点，否则输出最终答案。"""
-    last = state["messages"][-1]
-    if getattr(last, "tool_calls", None):
-        return "tools"
-    return "final_output"
+def _tool_result_text(result):
+    """MCP CallToolResult -> 纯文本。"""
+    parts = []
+    for item in result.content or []:
+        text = getattr(item, "text", None)
+        if text:
+            parts.append(text)
+    text = "\n".join(parts) if parts else str(result.content)
+    if getattr(result, "isError", False):
+        return "[工具错误] " + text
+    return text
 
 
-def output(state: State):
-    """最终输出：记录答案文本（引用与轨迹保留在 trace 中）。"""
-    content = state["messages"][-1].content
-    if isinstance(content, list):
-        content = "".join(
-            block.get("text", "") if isinstance(block, dict) else str(block)
-            for block in content
-        )
-    return {"results": content}
+class MultiHopAgent:
+    """手写的多跳 RAG 主控：连接大模型与 MCP 工具，维护上下文与执行轨迹。"""
+
+    def __init__(self):
+        self.mcp = MCPClient()
+        self.mcp.start()
+        self.tools = self.mcp.list_tools()
+        self.tool_schemas = tools_to_openai_schema(self.tools)
+        self.system_prompt = SYSTEM_PROMPT
+
+    def run(self, query, max_hop=3):
+        """执行一次完整的多跳问答，返回最终状态（results + trace）。"""
+        messages = [
+            {"role": "system", "content": self.system_prompt},
+            {"role": "user", "content": query},
+        ]
+        trace = []
+        hop = 0
+
+        while True:
+            hop += 1
+
+            # 停止条件：达到最大跳数，去掉工具能力，强制基于已有证据作答
+            if hop > max_hop:
+                messages.append({
+                    "role": "user",
+                    "content": "已达到最大检索轮数，请立即基于已获得的证据作答。",
+                })
+                response = chat(messages, tools=None)
+                trace.append({"hop": hop, "action": "force_answer"})
+                content = response.choices[0].message.content or ""
+                break
+
+            # think：模型决策
+            response = chat(messages, tools=self.tool_schemas)
+            msg = response.choices[0].message
+            messages.append(msg.model_dump(exclude_none=True))
+
+            tool_calls = msg.tool_calls or []
+            if tool_calls:
+                # route -> tools：执行工具并写回结果，进入下一跳
+                trace.append({
+                    "hop": hop,
+                    "action": "llm",
+                    "tool_calls": [
+                        {"name": tc.function.name,
+                         "args": _safe_json(tc.function.arguments)}
+                        for tc in tool_calls
+                    ],
+                })
+                for tc in tool_calls:
+                    result = self.mcp.call_tool(
+                        tc.function.name, _safe_json(tc.function.arguments)
+                    )
+                    messages.append({
+                        "role": "tool",
+                        "tool_call_id": tc.id,
+                        "content": result,
+                    })
+                continue
+
+            # route -> final_output：模型直接给出答案
+            trace.append({"hop": hop, "action": "answer"})
+            content = msg.content or ""
+            if isinstance(content, list):
+                content = "".join(
+                    b.get("text", "") if isinstance(b, dict) else str(b)
+                    for b in content
+                )
+            break
+
+        return {
+            "query": query,
+            "messages": messages,
+            "results": content,
+            "trace": trace,
+            "hop_count": hop,
+            "max_hop": max_hop,
+        }
+
+
+_agent = None
+
+
+def get_agent():
+    """进程内单例：避免每次提问都重新拉起 MCP 子进程。"""
+    global _agent
+    if _agent is None:
+        _agent = MultiHopAgent()
+    return _agent
