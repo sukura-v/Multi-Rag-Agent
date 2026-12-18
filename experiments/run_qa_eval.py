@@ -26,8 +26,8 @@ if str(ROOT) not in sys.path:
 
 from agent.llm import chat as llm_chat  # noqa: E402  导入即加载 .env
 from experiments.eval_core import (  # noqa: E402
-    DEFAULT_QA_N, OUTPUT_DIR, em_score, f1_score, load_queries,
-    parse_answer, sample_subset,
+    DEFAULT_QA_N, OUTPUT_DIR, em_score, f1_score, group_by_type,
+    is_insufficient, load_queries, parse_answer, sample_subset,
 )
 
 QA_SYSTEM_PROMPT = """你是问答助手。请只依据提供的证据回答问题。
@@ -106,6 +106,7 @@ def _make_row(item, raw, calls, latency, mode):
         "raw_output": raw.replace("\n", " ")[:500],
         "em": round(em_score(pred, gold), 4),
         "f1": round(f1_score(pred, gold), 4),
+        "insufficient": int(is_insufficient(pred)),
         "llm_calls": calls,
         "latency_sec": round(latency, 3),
     }
@@ -128,8 +129,10 @@ def summarize(rows, mode):
         "num_questions": n,
         "em": round(sum(r["em"] for r in rows) / n, 4),
         "f1": round(sum(r["f1"] for r in rows) / n, 4),
+        "insufficient_rate": round(sum(r["insufficient"] for r in rows) / n, 4),
         "avg_llm_calls": round(sum(r["llm_calls"] for r in rows) / n, 2),
         "avg_latency_sec": round(sum(r["latency_sec"] for r in rows) / n, 2),
+        "per_type": group_by_type(rows, ["em", "f1", "insufficient"]),
     }
 
 

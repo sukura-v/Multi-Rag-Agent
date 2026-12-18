@@ -21,7 +21,7 @@ if str(ROOT) not in sys.path:
 
 from experiments.eval_core import (  # noqa: E402
     DEFAULT_EVAL_N, OUTPUT_DIR, chunk_hit, compute_retrieval_metrics,
-    evidence_urls, load_queries, sample_subset,
+    evidence_urls, group_by_type, load_queries, sample_subset,
 )
 from retriever import Retriever, VALID_METHODS  # noqa: E402
 
@@ -59,6 +59,7 @@ def evaluate_method(retriever, questions, method, top_k):
         "mrr": round(sum(r["mrr"] for r in rows) / n, 4),
         "avg_latency_sec": round(elapsed / n, 4),
         "total_latency_sec": round(elapsed, 2),
+        "per_type": group_by_type(rows, [f"hit@{top_k}", f"recall@{top_k}", "mrr"]),
     }
     return rows, summary
 

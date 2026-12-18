@@ -97,3 +97,36 @@ def parse_answer(text):
     if m:
         return m.group(1).strip().strip('"')
     return text.splitlines()[0].strip() if text else ""
+
+
+def is_insufficient(prediction):
+    """无答案识别：模型是否回答“证据不足”（Insufficient information）。"""
+    p = (prediction or "").lower()
+    return ("insufficient" in p) or ("无法" in (prediction or "")) \
+        or ("不知道" in (prediction or ""))
+
+
+def group_by_type(rows, metric_fields):
+    """按 question_type 分组统计（PPT 要求“按类型分析”）。
+
+    rows: 每题结果列表（含 question_type 与数值指标字段）
+    metric_fields: 需要求均值的指标字段名列表
+    返回 {类型: {"num": n, 指标: 均值, ...}}
+    """
+    groups = {}
+    for r in rows:
+        t = r.get("question_type") or "unknown"
+        groups.setdefault(t, []).append(r)
+    out = {}
+    for t, rs in groups.items():
+        entry = {"num": len(rs)}
+        for f in metric_fields:
+            vals = []
+            for r in rs:
+                try:
+                    vals.append(float(r[f]))
+                except (KeyError, TypeError, ValueError):
+                    pass
+            entry[f] = round(sum(vals) / len(vals), 4) if vals else 0.0
+        out[t] = entry
+    return out

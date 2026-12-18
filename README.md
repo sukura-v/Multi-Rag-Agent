@@ -73,7 +73,7 @@ python experiments/analyze_errors.py --eval-type qa --top-n 5
 - **MCP 工具服务**：`mcp_server.py` 用官方 `mcp` SDK 实现，stdio 传输；智能体经手写 MCP 客户端（`agent/tools.py`，后台线程持久会话）调用。工具覆盖阶段一（`kb_overview`/`build_index`/`query_index_status`）、阶段二（`retrieve`/`read_evidence`，返回片段、文档 ID、分数与来源）与评估（`run_retrieval_eval`/`run_qa_eval`/`get_error_cases`）。
 - **Skills**：`skills/` 下三个 Markdown 说明适用场景、调用顺序、检索策略、证据引用与停止条件；`rag_qa.md` 在运行时注入系统提示词，驱动多跳行为。
 - **检索**：BM25（rank-bm25）、TF-IDF（scikit-learn）、向量（sentence-transformers/all-MiniLM-L6-v2，CPU）；切块步长 250 / 块大小 300 词，块继承文档全部来源元数据，保证引用可追溯。
-- **评估**：题集抽样种子固定 42 保证对照可比；证据命中判定为「URL 匹配 或 证据事实片段包含」。
+- **评估**：题集抽样种子固定 42 保证对照可比；证据命中判定为「URL 匹配 或 证据事实片段包含」；指标含 Hit@K / Recall@K / MRR / EM / F1 / 平均耗时 / 平均调用次数 / 无答案识别率（模型回答 "Insufficient information" 的比例——数据集本身无不可答题，该值过高说明检索失败）；汇总同时按问题类型（inference / comparison / temporal / null_query）分组统计。
 
 ## 对应报告章节
 
