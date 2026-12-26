@@ -1,6 +1,6 @@
 # Multi-hop RAG Agent
 
-基于 **MultiHop-RAG** 数据集的多跳检索增强问答（RAG）智能体：智能体主控（LangGraph）+ 大模型 API + MCP 工具服务 + Skills，CPU 可运行，无需训练模型。
+基于 **MultiHop-RAG** 数据集的多跳检索增强问答（RAG）智能体：智能体主控+ 大模型 API + MCP 工具服务 + Skills，CPU 可运行，无需训练模型。
 
 
 ## 项目结构
