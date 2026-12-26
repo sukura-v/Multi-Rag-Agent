@@ -31,7 +31,14 @@ def evaluate_method(retriever, questions, method, top_k):
     t0 = time.time()
     for i, item in enumerate(questions):
         results = retriever.search(item["query"], top_k=top_k, method=method)
-        hit_ranks = [r["rank"] for r in results if chunk_hit(r, item)]
+        # 同一文档可能被切成多块，按 doc_id 去重，只保留最优（最小）命中排名，
+        # 否则 recall@k 会把同一文档的多个块重复计数而虚增。
+        hit_ranks = []
+        seen_docs = set()
+        for r in results:
+            if chunk_hit(r, item) and r["doc_id"] not in seen_docs:
+                seen_docs.add(r["doc_id"])
+                hit_ranks.append(r["rank"])
         num_ev = max(len(evidence_urls(item)), 1)
         metrics = compute_retrieval_metrics(hit_ranks, num_ev, top_k)
         rows.append({
@@ -59,7 +66,7 @@ def evaluate_method(retriever, questions, method, top_k):
         "mrr": round(sum(r["mrr"] for r in rows) / n, 4),
         "avg_latency_sec": round(elapsed / n, 4),
         "total_latency_sec": round(elapsed, 2),
-        "per_type": group_by_type(rows, [f"hit@{top_k}", f"recall@{top_k}", "mrr"]),
+        "per_type": group_by_type(rows, ["hit@k", "recall@k", "mrr"]),
     }
     return rows, summary
 

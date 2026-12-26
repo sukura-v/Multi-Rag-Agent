@@ -26,7 +26,10 @@ def load(path):
 
 
 def clean_docx(data):
-    """以 url 为唯一键去重，content 缺失时用 title+fact 兜底，保留来源元数据。"""
+    """以 url 为唯一键去重，content 缺失时用 title+fact 兜底，保留来源元数据。
+
+    注意：MultiHop-RAG corpus.json 的正文字段名为 body（content 字段不存在）。
+    """
     docx = []
     seen = set()
     for item in data:
@@ -34,7 +37,7 @@ def clean_docx(data):
         if not url or url in seen:
             continue
         seen.add(url)
-        content = (item.get("content") or "").strip()
+        content = (item.get("body") or item.get("content") or "").strip()
         if not content:
             content = " ".join(
                 t for t in (item.get("title") or "", item.get("fact") or "") if t

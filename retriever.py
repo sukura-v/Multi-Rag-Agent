@@ -33,6 +33,10 @@ EMB_MODEL_PATH = INDEX_DIR / "embedding_model.txt"
 VECTOR_MODEL_DEFAULT = "sentence-transformers/all-MiniLM-L6-v2"
 VALID_METHODS = ("BM25", "TFIDF", "VECTOR")
 
+# 混合检索（RRF）参数：每路取候选池大小，RRF 融合常数 k
+HYBRID_POOL = 50
+RRF_K = 60
+
 
 def _tokenize(text):
     """英文新闻的简单分词（小写 + 去空），CPU 可运行。"""
@@ -131,7 +135,15 @@ class Retriever:
     # ---------- 检索 ----------
 
     def search(self, query, top_k=5, method="BM25"):
-        """返回 top_k 个片段，含分数与完整来源信息，按分数降序。"""
+        """返回 top_k 个片段，含分数与完整来源信息，按分数降序。
+
+        method=HYBRID 时对 BM25 与向量两路结果做 RRF 融合
+        （score = Σ 1/(RRF_K + rank)，各路候选池 HYBRID_POOL）。
+        """
+        if method == "HYBRID":
+            return self._search_hybrid(query, top_k=top_k)
+        if method == "MULTIQUERY":
+            return self._search_multiquery(query, top_k=top_k)
         if method == "BM25":
             scores = self._load_bm25().get_scores(_tokenize(query))
         elif method == "TFIDF":
@@ -166,6 +178,143 @@ class Retriever:
                 "category": c.get("category"),
                 "content": c.get("content"),
             })
+        return results
+
+    def _search_hybrid(self, query, top_k=5):
+        """混合检索：BM25 + 向量两路 RRF 融合（倒数排名融合，无需调权）。
+
+        chunk_id 为唯一键；两路均未命中的块不进入融合结果。
+        返回结构与单路检索完全一致（rank 从 1 开始，score 为融合分数）。
+        """
+        bm25_list = self.search(query, top_k=HYBRID_POOL, method="BM25")
+        vec_list = self.search(query, top_k=HYBRID_POOL, method="VECTOR")
+
+        fused = {}   # chunk_id -> {"score", "chunk"}
+        for lst in (bm25_list, vec_list):
+            for r in lst:
+                cid = r["chunk_id"]
+                entry = fused.setdefault(cid, {"score": 0.0, "chunk": r})
+                entry["score"] += 1.0 / (RRF_K + r["rank"])
+
+        ranked = sorted(fused.values(), key=lambda e: -e["score"])[:top_k]
+        results = []
+        for rank, e in enumerate(ranked, start=1):
+            c = dict(e["chunk"])
+            c["rank"] = rank
+            c["score"] = round(e["score"], 4)
+            results.append(c)
+        return results
+
+    # ---------- 路径 C：LLM 多查询分解 ----------
+
+    MQ_CACHE_PATH = INDEX_DIR / "multiquery_cache.json"
+
+    _DECOMPOSE_PROMPT = """You are a search query planner for a multi-hop question \
+answering system over an English tech-news corpus.
+
+Decompose the question into 2-3 short English keyword search queries. Each query \
+should target ONE distinct entity, product or aspect implied by the question, so \
+that combining their results covers all evidence documents. Do not answer the \
+question. Output ONLY a JSON array of strings, no other text.
+
+Examples:
+Question: Did Engadget report a MacBook Air discount before The Verge reported a Galaxy Buds 2 discount?
+["MacBook Air discount Engadget", "Galaxy Buds 2 discount The Verge"]
+
+Question: Which outlet reported the Pixel 8 deal first, Wired or TechRadar?
+["Pixel 8 deal Wired", "Pixel 8 deal TechRadar"]"""
+
+    def _decompose_query(self, query):
+        """LLM 把问题拆成 2-3 个子查询；失败时回退为原查询本身。
+
+        结果缓存到 data/index/multiquery_cache.json，重复评估不重复调用 API。
+        """
+        cache = {}
+        if self.MQ_CACHE_PATH.exists():
+            try:
+                cache = json.loads(self.MQ_CACHE_PATH.read_text(encoding="utf-8"))
+            except json.JSONDecodeError:
+                cache = {}
+        if query in cache:
+            return cache[query]
+
+        sub_queries = None
+        try:
+            from agent.llm import chat  # 延迟导入，避免无 API 场景也加载
+            resp = chat([
+                {"role": "system", "content": self._DECOMPOSE_PROMPT},
+                {"role": "user", "content": query},
+            ], temperature=0.0, max_tokens=200)
+            text = resp.choices[0].message.content or ""
+            text = text.strip().removeprefix("```json").removeprefix("```").removesuffix("```").strip()
+            parsed = json.loads(text)
+            if isinstance(parsed, list):
+                qs = [str(q).strip() for q in parsed if str(q).strip()]
+                if 1 <= len(qs) <= 4:
+                    sub_queries = qs
+        except Exception:
+            sub_queries = None
+
+        if not sub_queries:
+            sub_queries = [query]
+        cache[query] = sub_queries
+        self.index_dir.mkdir(parents=True, exist_ok=True)
+        self.MQ_CACHE_PATH.write_text(
+            json.dumps(cache, ensure_ascii=False, indent=2), encoding="utf-8")
+        return sub_queries
+
+    def _search_multiquery(self, query, top_k=5):
+        """多查询检索 v3.3：原查询保序 + 子查询补位（文档级去重）。
+
+        流程：
+        1. LLM 把问题拆成 2-3 个子查询（结果缓存，失败回退空列表）；
+        2. 原查询走 HYBRID 取候选池，按 doc_id 去重保序——
+           保证 5 个名额尽量分给不同文档（不劣于纯 HYBRID 的 Hit@5）；
+        3. 若名额未满（原查询 Top-K 有同文档多块挤占），用子查询独有文档
+           （按其在子列表中的最优排名排序）回填，只增不减 Recall。
+        """
+        sub_queries = self._decompose_query(query)
+        base = self.search(query, top_k=HYBRID_POOL, method="HYBRID")
+
+        # 子查询命中：chunk_id -> (最优子排名, chunk)
+        sub_hits = {}
+        for sq in sub_queries:
+            for r in self.search(sq, top_k=10, method="HYBRID"):
+                cid = r["chunk_id"]
+                if cid not in sub_hits or r["rank"] < sub_hits[cid][0]:
+                    sub_hits[cid] = (r["rank"], r)
+
+        selected, seen_docs = [], set()
+        for r in base:
+            if r["doc_id"] not in seen_docs:
+                selected.append(r)
+                seen_docs.add(r["doc_id"])
+            if len(selected) >= top_k:
+                break
+
+        # 名额未满时用子查询独有文档回填
+        if len(selected) < top_k and sub_hits:
+            extras = [(rk, c) for cid, (rk, c) in sub_hits.items()
+                      if c["doc_id"] not in seen_docs]
+            extras.sort(key=lambda x: x[0])
+            for _, c in extras:
+                if len(selected) >= top_k:
+                    break
+                selected.append(c)
+                seen_docs.add(c["doc_id"])
+
+        # 兜底：仍不足时按原顺序补 base 剩余块
+        for r in base:
+            if len(selected) >= top_k:
+                break
+            if r["chunk_id"] not in {c["chunk_id"] for c in selected}:
+                selected.append(r)
+
+        results = []
+        for rank, c in enumerate(selected[:top_k], start=1):
+            c = dict(c)
+            c["rank"] = rank
+            results.append(c)
         return results
 
     def read_doc(self, doc_id):

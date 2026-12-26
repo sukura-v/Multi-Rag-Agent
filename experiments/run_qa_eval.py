@@ -32,9 +32,12 @@ from experiments.eval_core import (  # noqa: E402
 
 QA_SYSTEM_PROMPT = """你是问答助手。请只依据提供的证据回答问题。
 要求：
-- 第一行输出 “Answer: <简短答案>”（如 Yes/No/名称/日期）。
+- 第一行输出 “Answer: <简短答案>”，答案必须尽可能短：是/否类问题只写 Yes 或 No；
+  问哪个媒体/产品/日期就只写该名称或日期，禁止附加解释、从句或标点。
+- 判断标准：证据中包含能直接回答问题的具体事实（如某媒体对某产品的具体降价报道、
+  具体日期、具体名称）就给出该简短答案，不要因细节缺失而拒绝；
+  若证据只是相关话题但不含能回答问题的具体事实，回答 “Insufficient information”。
 - 之后逐条列出证据（Evidence: 标题 | 媒体 | url）。
-- 证据不足时回答 “Insufficient information”，禁止编造。
 """
 
 
@@ -187,7 +190,7 @@ if __name__ == "__main__":
     parser.add_argument("--mode", default="all",
                         choices=["no_kb", "single_rag", "multi_rag", "all"])
     parser.add_argument("--method", default="BM25",
-                        choices=["BM25", "TFIDF", "VECTOR"])
+                        choices=["BM25", "TFIDF", "VECTOR", "HYBRID", "MULTIQUERY"])
     parser.add_argument("--n", type=int, default=DEFAULT_QA_N)
     args = parser.parse_args()
     print(run_eval(mode=args.mode, method=args.method, num_questions=args.n))

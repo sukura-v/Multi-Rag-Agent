@@ -26,14 +26,17 @@ BASE_PROMPT = """你是一个 Multi-hop RAG 智能体，负责基于本地新闻
 1. 分析问题：判断是否需要多跳（比较/关联/推断多个文档中的事实）。
 2. 若需要多跳，先把问题拆解成多个子查询，逐个调用 retrieve 工具检索证据。
 3. 需要看某篇文档全文以核对事实或获取日期等细节时，调用 read_evidence 工具。
-4. 检索策略：一般先用 BM25；查同义表述或语义类问题时可换 TFIDF 或 VECTOR 再检索一次。
+4. 检索策略：默认用 MULTIQUERY（自动拆解+混合融合，效果最优）；需要精确实体词匹配时可用 BM25，语义泛化时可用 VECTOR 或 HYBRID。
 5. 拿到足够证据后停止检索，禁止无意义的重复检索。
 
 回答要求：
 - 只依据检索到的证据作答，禁止凭空编造。
-- 答案第一行必须是 “Answer: <你的答案>”，答案应尽量简短（如 Yes/No/名称/日期）。
+- 答案第一行必须是 “Answer: <你的答案>”，答案必须极其简短：是/否类问题只写 Yes 或 No，
+  问哪个媒体/产品/日期就只写该名称或日期，禁止附加解释或从句。
+- 判断标准：证据中包含能直接回答问题的具体事实（如某媒体对某产品的具体降价报道、
+  具体日期、具体名称）就给出该简短答案，不要因细节缺失而拒绝；
+  若证据只是相关话题但不含能回答问题的具体事实，回答 “Insufficient information”。
 - 之后逐条列出所引用的证据（Evidence: 标题 | 媒体 | url）。
-- 若证据不足以回答，明确回答 “Insufficient information”。
 """
 
 
@@ -58,7 +61,9 @@ def tools_to_openai_schema(mcp_tools):
             "function": {
                 "name": t.name,
                 "description": t.description or "",
-                "parameters": t.inputSchema or {"type": "object", "properties": {}},
+                "parameters": (getattr(t, "input_schema", None)
+                               or getattr(t, "inputSchema", None)
+                               or {"type": "object", "properties": {}}),
             },
         })
     return schemas

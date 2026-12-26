@@ -26,11 +26,11 @@ if str(ROOT) not in sys.path:
 
 load_dotenv(ROOT / ".env")
 
-from mcp.server.fastmcp import FastMCP  # noqa: E402
+from mcp.server.mcpserver import MCPServer  # noqa: E402  (mcp>=2: FastMCP 更名 MCPServer)
 
 from retriever import Retriever, index_status, VALID_METHODS  # noqa: E402
 
-mcp = FastMCP("MultiHopRAG")
+mcp = MCPServer("MultiHopRAG")
 
 _retriever = None
 
@@ -88,9 +88,13 @@ def query_index_status() -> str:
 def retrieve(
     query: str,
     top_k: int = 5,
-    method: Literal["BM25", "TFIDF", "VECTOR"] = "BM25",
+    method: Literal["BM25", "TFIDF", "VECTOR", "HYBRID", "MULTIQUERY"] = "MULTIQUERY",
 ) -> str:
-    """按指定检索方法返回 Top-K 相关证据片段，含片段内容、chunk_id、doc_id、分数与来源。"""
+    """按指定检索方法返回 Top-K 相关证据片段，含片段内容、chunk_id、doc_id、分数与来源。
+
+    method 说明：BM25/TFIDF/VECTOR 为单路检索；HYBRID 为 BM25+向量 RRF 融合；
+    MULTIQUERY 为 LLM 拆解多查询 + HYBRID + 文档级去重补位（效果最优，默认）。
+    """
     results = get_retriever().search(query, top_k=top_k, method=method)
     return _dump({"query": query, "method": method, "top_k": top_k, "results": results})
 

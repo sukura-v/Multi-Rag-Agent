@@ -9,6 +9,7 @@
 """
 
 import asyncio
+import os
 import sys
 import threading
 from contextlib import AsyncExitStack
@@ -18,6 +19,10 @@ from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
 ROOT = Path(__file__).resolve().parent.parent
+
+# 让子进程（MCP 服务）通过继承拿到 HF 缓存/离线等配置
+from dotenv import load_dotenv  # noqa: E402
+load_dotenv(ROOT / ".env")
 
 
 class MCPClient:
@@ -41,8 +46,11 @@ class MCPClient:
 
     async def _open(self):
         self._stack = AsyncExitStack()
+        # 显式继承完整环境变量：mcp 默认最小环境会丢失 HF_HOME / HF_HUB_OFFLINE 等，
+        # 导致向量模型加载时触发 huggingface_hub 对 fsspec 的导入而污染 stdio 协议。
         params = StdioServerParameters(
-            command=sys.executable, args=[self.server_script]
+            command=sys.executable, args=[self.server_script],
+            env=dict(os.environ),
         )
         read, write = await self._stack.enter_async_context(stdio_client(params))
         session = await self._stack.enter_async_context(ClientSession(read, write))
